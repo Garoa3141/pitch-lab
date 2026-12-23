@@ -21,6 +21,7 @@ h1{font-size:clamp(32px,5vw,46px);line-height:1.05;letter-spacing:-.02em;margin:
 .lead{margin:0;color:var(--mut);max-width:44ch}
 .readout{display:grid;grid-template-columns:auto 230px;gap:2px 18px;align-items:center}
 .note{font-size:clamp(52px,8vw,76px);font-weight:700;line-height:1;grid-row:span 2;min-width:2.4em;text-align:right;color:var(--voice);white-space:nowrap}
+.note small{font-size:.5em;margin-left:.08em}
 .note.dim{color:#4a5163}
 .sub{color:var(--mut);font-size:15px;white-space:nowrap;font-variant-numeric:tabular-nums}
 .meter{position:relative;height:30px;border-radius:8px;background:linear-gradient(90deg,var(--off) 0,#3a2a2c 30%,var(--ok) 42%,var(--ok) 58%,#3a2a2c 70%,var(--off) 100%);opacity:.9}
@@ -186,6 +187,7 @@ const JP=['ド','ド♯','レ','レ♯','ミ','ファ','ファ♯','ソ','ソ♯
 const pc=m=>((m%12)+12)%12;
 const nm=m=>LET[pc(m)]+(Math.floor(m/12)-1);
 const jp=m=>JP[pc(m)];
+const octN=m=>Math.floor(m/12)-1;
 const BLACK=new Set([1,3,6,8,10]);
 const EX=[
   {id:'s5',name:'ドレミファソファミレド',st:[0,2,4,5,7,5,4,2,0],bt:[1,1,1,1,1,1,1,1,2]},
@@ -204,23 +206,45 @@ let best={};try{best=JSON.parse(localStorage.getItem('pitchlab-best')||'{}')||{}
 /* ---------- pitch detection (YIN) ---------- */
 function yin(b,sr){
   const W=b.length>>1,maxT=Math.min(W-1,Math.floor(sr/60)),minT=Math.max(2,Math.floor(sr/1100));
-  const d=new Float32Array(maxT+2);let run=0;d[0]=1;
-  for(let t=1;t<=maxT+1;t++){let s=0;for(let i=0;i<W;i++){const x=b[i]-b[i+t];s+=x*x}run+=s;d[t]=run?s*t/run:1}
+  const d=new Float32Array(maxT+2),raw=new Float32Array(maxT+2),P=new Float64Array(b.length+1);let run=0;d[0]=1;
+  for(let i=0;i<b.length;i++)P[i+1]=P[i]+b[i]*b[i];
+  for(let t=1;t<=maxT+1;t++){let s=0;for(let i=0;i<W;i++){const x=b[i]-b[i+t];s+=x*x}raw[t]=s;run+=s;d[t]=run?s*t/run:1}
+  /* normalised similarity (1 = identical one period later); fairer than d[] for short periods */
+  const ns=t=>{const m=P[W]+P[W+t]-P[t];return m>0?1-raw[t]/m:0};
   let T=-1;
   for(let t=minT;t<=maxT;t++){if(d[t]<0.15){while(t+1<=maxT&&d[t+1]<d[t])t++;T=t;break}}
   if(T<0){let mn=0.35;for(let t=minT;t<=maxT;t++)if(d[t]<mn){mn=d[t];T=t}}
   if(T<0)return null;
+  /* octave check: compare the dip at T with dips at T/3, T/2, 2T, 3T and take the shortest period whose dip is
+     nearly as deep as the deepest one. Stops the classic one-octave-up (strong 2nd harmonic) and down errors. */
+  const dip=c=>{const w=Math.max(2,Math.round(c*0.03));let bt=-1,bv=-9;for(let t=Math.max(minT,c-w);t<=Math.min(maxT,c+w);t++){const v=ns(t);if(v>bv){bv=v;bt=t}}return [bt,bv]};
+  const cands=[T/8,T/7,T/6,T/5,T/4,T/3,T/2,T,2*T,3*T].map(Math.round).filter(c=>c>=minT&&c<=maxT).map(dip).filter(x=>x[0]>0);
+  const nmax=Math.max(...cands.map(x=>x[1]));
+  for(const [ct,cv] of cands)if(cv>=nmax-0.07){T=ct;break}
+  if(T<1||T>=maxT)return null;
   const a=d[T-1],c=d[T],e=d[T+1],den=a+e-2*c,sh=den?(a-e)/(2*den):0;
   yin.q=d[T];return sr/(T+(Math.abs(sh)<1?sh:0));
 }
 const rms=b=>{let s=0;for(let i=0;i<b.length;i++)s+=b[i]*b[i];return Math.sqrt(s/b.length)};
 const toM=f=>69+12*Math.log2(f/440);
+/* a sudden one- or two-octave jump that lasts under ~0.1 s is a detection slip, not singing: fold it back */
+function octFixer(){let ref=null,lastT=-9,run=0,runK=0,recent=[];
+  const fx=(m,t)=>{fx.undo=0;if(m==null)return null;
+    if(t-lastT>0.35){ref=null;recent=[];run=0}lastT=t;
+    if(ref!=null){const k=Math.round((m-ref)/12);
+      if(k!==0&&Math.abs(m-ref-12*k)<1.3){if(k===runK)run++;else{runK=k;run=1}
+        if(run<7)m-=12*k;else{recent=[];run=0;fx.undo=k}}else run=0}
+    recent.push(m);if(recent.length>9)recent.shift();const v=[...recent].sort((x,y)=>x-y);ref=v[v.length>>1];return m};
+  return fx}
+/* the leap was real: move the last 6 voiced points, held back until now, to where they were sung */
+function undoHold(pts,k){for(let i=pts.length-1,n=0;i>=0&&n<6;i--)if(pts[i].m!=null){pts[i].m+=12*k;n++}}
+let octLive=octFixer();
 const med3=a=>{const v=a.filter(x=>x!=null);if(!v.length)return null;v.sort((x,y)=>x-y);return v[v.length>>1]};
 
 /* ---------- state ---------- */
 let voicedRun=0,noise=0.001,mode='free',ac=null,analyser=null,buf=null,micOn=false,stream=null;
 let trail=[],allM=[],hist=[],cur=null,curTarget=null;
-let prac={notes:[],running:false,listen:false,end:0,t0:0};
+let prac={shift:0,votes:{},notes:[],running:false,listen:false,end:0,t0:0};
 let fileT=[],fileDur=0,fileBuf=null,fileSrc=null,playStart=0,playing=false,playWhich='me';
 let refT=[],refDur=0,refBuf=null,refOff=0;
 let lastRes=null,rec=null,takes=[];
@@ -248,7 +272,7 @@ async function startMic(){
     const src=ac.createMediaStreamSource(stream);analyser=ac.createAnalyser();analyser.fftSize=2048;
     const hp=ac.createBiquadFilter();hp.type='highpass';hp.frequency.value=70;hp.Q.value=0.7;
     const lp=ac.createBiquadFilter();lp.type='lowpass';lp.frequency.value=2000;lp.Q.value=0.7;
-    src.connect(hp).connect(lp).connect(analyser);noise=0.001;voicedRun=0;
+    src.connect(hp).connect(lp).connect(analyser);noise=0.001;voicedRun=0;octLive=octFixer();
     buf=new Float32Array(2048);micOn=true;trail=[];allM=[];warn('');updMic();return true;
   }catch(e){
     warn(MOBILE?'この画面ではマイクが使えません。ボイスメモなどで録音して、「録音を解析」タブか、「音階練習」の「録音ファイルで採点」で読み込んでください。':'この表示環境ではマイクが使えないようです。ダウンロードしたHTMLファイルをパソコンのChromeかEdgeで開いて使うか、「録音を解析」タブで録音ファイルを読み込んでください。');
@@ -272,15 +296,17 @@ function capture(){
   voicedRun=m==null?0:voicedRun+1;if(voicedRun<2&&!(cur!=null))m=null;
   hist.push(m);if(hist.length>3)hist.shift();
   m=m==null?null:med3(hist);
-  const t=ac.currentTime;let d=m,e=null;curTarget=null;
+  const t=ac.currentTime;m=octLive(m,t);if(octLive.undo){undoHold(trail,octLive.undo);if(rec)undoHold(rec.trail,octLive.undo)}let d=m,e=null;curTarget=null;
   if(prac.running&&!prac.listen){
     const n=activeNote(t);
     if(n){curTarget=n;
-      if(m!=null){if($('#fold').checked)d=m+12*Math.round((n.m-m)/12);e=(d-n.m)*100;
-        const len=n.t1-n.t0;if(t>n.t0+Math.min(0.25,len*0.2)&&t<n.t1-0.05)n.errs.push(e)}}
+      if(m!=null&&$('#fold').checked){const k=Math.round((n.m-m)/12);prac.votes[k]=(prac.votes[k]||0)+1;
+        const top=+Object.keys(prac.votes).reduce((x,y)=>prac.votes[y]>prac.votes[x]?y:x);
+        if(12*top!==prac.shift){const dv=12*top-prac.shift;trail.forEach(p=>{if(p.m!=null)p.m+=dv});prac.shift=12*top}}}
   }
+  if(m!=null&&mode==='prac'){d=m+prac.shift;if(curTarget)e=(d-curTarget.m)*100}
   cur=d;if(!(mode==='prac'&&!prac.running))trail.push({t,m:d,e});
-  if(rec)rec.trail.push({t:t-rec.t0,m:d,e});
+  if(rec)rec.trail.push({t:t-rec.t0,m});
   while(trail.length&&trail[0].t<t-30)trail.shift();
   if(m!=null&&mode==='free'){allM.push(m);if(allM.length>30000)allM.shift()}
 }
@@ -303,7 +329,7 @@ async function runPractice(listen){
   if(rec)await stopRec();
   const s=spb(),c0=ac.currentTime+0.25;
   for(let k=0;k<4;k++)tone(k?1200:1600,c0+k*s,c0+k*s+0.05,0.15,'square');
-  prac.notes=buildNotes(c0+4*s);prac.listen=listen;prac.running=true;
+  prac.notes=buildNotes(c0+4*s);prac.listen=listen;prac.running=true;prac.shift=0;prac.votes={};
   if(!listen&&$('#recPrac').checked){const ex=EX[+$('#ex').value];startRec('prac',`${ex.name}（${jp(+$('#root').value)} ${nm(+$('#root').value)}）`)}
   prac.end=prac.notes[prac.notes.length-1].t1;trail=[];lastRes=null;$('#result').innerHTML='';
   if(listen||$('#guide').checked)prac.notes.forEach(n=>tone(440*2**((n.m-69)/12),n.t0,n.t1,listen?0.22:0.12));
@@ -312,8 +338,18 @@ async function runPractice(listen){
 function finishPractice(){
   prac.running=false;setBtns();
   if(prac.listen){prac.notes=buildNotes(0);return}
-  scoreNotes();
+  settleTake();scoreNotes();
   if(rec){const rr=rec;stopRec({score:lastRes.score,ex:+$('#ex').value,root:+$('#root').value,notes:prac.notes.map(n=>({m:n.m,t0:n.t0-rr.t0,t1:n.t1-rr.t0}))})}
+}
+/* score with the single octave shift that puts most of the take in tune */
+function settleTake(){
+  const raw=trail.filter(p=>p.m!=null).map(p=>({p,m:p.m-prac.shift,n:activeNote(p.t)}));
+  let bs=0,bc=-1;for(const k of $('#fold').checked?[0,-1,1,-2,2,-3,3]:[0]){
+    const c=raw.filter(q=>q.n&&Math.abs(q.m+12*k-q.n.m)<=0.5).length;if(c>bc){bc=c;bs=12*k}}
+  if(!bc&&$('#fold').checked)bs=prac.shift;
+  prac.shift=bs;prac.notes.forEach(n=>n.errs=[]);
+  for(const q of raw){q.p.m=q.m+bs;q.p.e=null;if(!q.n)continue;q.p.e=(q.p.m-q.n.m)*100;
+    const len=q.n.t1-q.n.t0;if(q.p.t>q.n.t0+Math.min(0.25,len*0.2)&&q.p.t<q.n.t1-0.05)q.n.errs.push(q.p.e)}
 }
 function scoreNotes(){
   const ex=EX[+$('#ex').value];
@@ -326,53 +362,43 @@ function scoreNotes(){
   const prev=best[ex.id]||0;
   if(all.length){if(score>prev)best[ex.id]=score;hist2.push({d:Date.now(),ex:ex.id,s:score});if(hist2.length>300)hist2=hist2.slice(-300);
     try{localStorage.setItem('pitchlab-best',JSON.stringify(best));localStorage.setItem('pitchlab-hist',JSON.stringify(hist2))}catch(e){}}
-  lastRes={score,bias,rows,prev,n:all.length};
+  rows.forEach(x=>x.m-=prac.shift);
+  lastRes={score,bias,rows,prev,n:all.length,shift:prac.shift};
   renderResult();renderStats();
 }
 
 /* ---------- score a recorded file against the exercise ---------- */
-function segments(T){
-  /* a new note starts only after ~4 frames stay away from the current one, so vibrato does not split it */
-  const out=[];let s=null,pend=[];
-  const end=()=>{if(s&&s.last-s.start>=0.12){const v=s.pts.map(p=>p.m).sort((a,b)=>a-b);out.push({t0:s.start,t1:s.last,m:v[v.length>>1],pts:s.pts})}s=null};
-  const open=a=>{const v=a.map(p=>p.m).sort((x,y)=>x-y);s={pts:a,ref:v[v.length>>1],start:a[0].t,last:a[a.length-1].t}};
-  for(const p of T){
-    if(p.m==null){if(s&&p.t-s.last>0.05){end();pend=[]}continue}
-    if(!s||p.t-s.last>0.15){end();pend=[];open([p]);continue}
-    if(Math.abs(p.m-s.ref)<0.6){s.pts.push(...pend,p);pend=[];s.last=p.t;s.ref=s.ref*0.85+p.m*0.15}
-    else{pend.push(p);if(pend.length>=4||(pend.length>=2&&Math.abs(pend[pend.length-1].m-pend[pend.length-2].m)<0.3&&Math.abs(p.m-s.ref)>1.2)){end();open(pend);pend=[]}}
-  }
-  end();return out;
-}
 function scoreRecording(T){
-  const fold=$('#fold').checked,tg=buildNotes(0),segs=segments(T);
-  const F=(m,t)=>fold?m+12*Math.round((t-m)/12):m;
-  const cost=(sg,t)=>Math.min(3,Math.abs(F(sg.m,t)-t));
-  const n=segs.length,k=tg.length,D=[...Array(n+1)].map(()=>new Float64Array(k+1)),P=[...Array(n+1)].map(()=>new Int8Array(k+1));
-  for(let i=1;i<=n;i++){D[i][0]=i*1.0;P[i][0]=1}for(let j=1;j<=k;j++){D[0][j]=j*2.5;P[0][j]=2}
-  for(let i=1;i<=n;i++)for(let j=1;j<=k;j++){
-    const m=D[i-1][j-1]+cost(segs[i-1],tg[j-1].m),sk=D[i-1][j]+1.0,ms=D[i][j-1]+2.5;
-    if(m<=sk&&m<=ms){D[i][j]=m;P[i][j]=0}else if(sk<=ms){D[i][j]=sk;P[i][j]=1}else{D[i][j]=ms;P[i][j]=2}}
-  const own=new Array(n).fill(-1);
-  for(let i=n,j=k;i>0||j>0;){const op=P[i][j];if(op===0){own[i-1]=j-1;i--;j--}else if(op===1)i--;else j--}
-  for(let pass=0;pass<2;pass++)for(let i=0;i<n;i++)if(own[i]<0){const c=[own[i-1],own[i+1]].filter(x=>x!=null&&x>=0);
-    for(const j of c)if(cost(segs[i],tg[j].m)<1){own[i]=j;break}}
-  tg.forEach((t,j)=>{const ss=segs.filter((_,i)=>own[i]===j);
-    if(ss.length){t.t0=ss[0].t0;t.t1=ss[ss.length-1].t1;const len=t.t1-t.t0;
-      ss.forEach(sg=>sg.pts.forEach(p=>{if(p.t>t.t0+Math.min(0.25,len*0.2))t.errs.push((F(p.m,t.m)-t.m)*100)}))}else t.miss=true});
+  let best=null;for(const k of $('#fold').checked?[0,-1,1,-2,2,-3,3]:[0]){const q=alignTake(T,12*k);if(!best||q.cost<best.cost-1e-6)best=q}
+  return best;
+}
+/* walk through the frames in time order and give each one to a target note (never going back), choosing the
+   split with the smallest total distance; works for legato singing, where there is no gap to cut at */
+function alignTake(T,shift){
+  const tg=buildNotes(0),k=tg.length,F=m=>m+shift,V=T.filter(p=>p.m!=null),n=V.length;
+  let prev=new Float64Array(k).fill(1e9),cost=1e9;const from=[];
+  for(let i=0;i<n;i++){const cur=new Float64Array(k),fr=new Uint8Array(k);
+    for(let j=0;j<k;j++){let c=i?prev[j]:(j?1e9:0);if(i&&j&&prev[j-1]<c){c=prev[j-1];fr[j]=1}
+      cur[j]=c+Math.min(3,Math.abs(F(V[i].m)-tg[j].m))}
+    from.push(fr);prev=cur}
+  const own=tg.map(()=>[]);
+  if(n){cost=prev[k-1];let j=k-1;for(let i=n-1;i>=0;i--){own[j].unshift(V[i]);if(from[i][j])j--}}
+  tg.forEach((t,j)=>{const q=own[j];if(q.length<7){t.miss=true;return}
+    t.t0=q[0].t;t.t1=q[q.length-1].t;const len=t.t1-t.t0;
+    q.forEach(p=>{if(p.t>t.t0+Math.min(0.25,len*0.2)&&p.t<t.t1-0.03)t.errs.push((F(p.m)-t.m)*100)})});
   for(let j=0;j<k;j++)if(tg[j].miss){const pv=tg.slice(0,j).reverse().find(x=>!x.miss),nx=tg.slice(j+1).find(x=>!x.miss);
     const a=pv?pv.t1+0.05:(nx?nx.t0-0.7:0),b=nx?nx.t0-0.05:a+0.6;tg[j].t0=a;tg[j].t1=Math.max(a+0.2,Math.min(b,a+0.8))}
   const tr=T.map(p=>{if(p.m==null)return {t:p.t,m:null,e:null};const n2=tg.find(x=>p.t>=x.t0&&p.t<=x.t1);
     if(!n2){const nn=tg.reduce((x,y)=>Math.min(Math.abs(p.t-y.t0),Math.abs(p.t-y.t1))<Math.min(Math.abs(p.t-x.t0),Math.abs(p.t-x.t1))?y:x);return {t:p.t,m:F(p.m,nn.m),e:null}}const d=F(p.m,n2.m);return {t:p.t,m:d,e:(d-n2.m)*100}});
-  return {notes:tg,trail:tr};
+  return {notes:tg,trail:tr,shift,cost};
 }
 $('#pracFile').addEventListener('change',async ev=>{
   const f=ev.target.files[0];if(!f||prac.running)return;ev.target.value='';
   const h=$('#result');h.innerHTML='<div class="res"><h3>解析中…</h3><p id="pfp"></p></div>';
   try{const r=await analyze(f,$('#pfp'));const sc=scoreRecording(r.T);
-    prac.notes=sc.notes;trail=sc.trail;scoreNotes();
+    prac.notes=sc.notes;prac.shift=sc.shift;trail=sc.trail;scoreNotes();
     const ex=EX[+$('#ex').value];
-    saveTake({kind:'prac',label:`${ex.name}（${jp(+$('#root').value)} ${nm(+$('#root').value)}）・ファイル`,dur:r.dur,trail:sc.trail.map(p=>({t:p.t,m:p.m,e:p.e})),blob:f,type:f.type,
+    saveTake({kind:'prac',label:`${ex.name}（${jp(+$('#root').value)} ${nm(+$('#root').value)}）・ファイル`,dur:r.dur,trail:r.T.map(p=>({t:p.t,m:p.m})),blob:f,type:f.type,
       score:lastRes.score,ex:+$('#ex').value,root:+$('#root').value,notes:prac.notes.map(n=>({m:n.m,t0:n.t0,t1:n.t1}))});
   }catch(e){h.innerHTML='<div class="res"><h3>読み込めませんでした</h3><p></p></div>';h.querySelector('p').textContent=badMsg(f,e)}
 });
@@ -427,8 +453,8 @@ function renderResult(){
   const tend=r.bias<-15?`全体的に<b>低め（約${Math.round(-r.bias)}セント）</b>のクセがあります。音を上から取るイメージで。`:r.bias>15?`全体的に<b>高め（約${Math.round(r.bias)}セント）</b>のクセがあります。力みすぎに注意。`:'高い・低いのクセはほとんどありません。';
   const sc=r.rows.filter(x=>x.med!=null);const worst=sc.length?sc.reduce((a,b)=>Math.abs(b.med)>Math.abs(a.med)?b:a):null;
   const w=worst&&Math.abs(worst.med)>30?` 一番ずれたのは「${jp(worst.m)}」（${worst.med>0?'+':''}${Math.round(worst.med)}セント）。`:'';
-  $('#result').innerHTML=`<div class="res"><h3>${r.score}点${r.score>r.prev&&r.prev?'　自己ベスト更新':''}</h3><p>${tend}${w}</p>`+
-   r.rows.map(x=>`<div class="row"><span>${jp(x.m)} ${nm(x.m)}</span><div class="tr"><div class="fl" style="width:${Math.round(x.ok*100)}%;background:${x.ok>=.7?'var(--ok)':x.ok>=.4?'var(--voice)':'var(--off)'}"></div></div><span class="n">${Math.round(x.ok*100)}%</span><span class="n c">${x.med==null?'—':(x.med>0?'+':'')+Math.round(x.med)+'¢'}</span></div>`).join('')+
+  $('#result').innerHTML=`<div class="res"><h3>${r.score}点${r.score>r.prev&&r.prev?'　自己ベスト更新':''}</h3><p>${tend}${w}${r.shift?` 目標より<b>${Math.abs(r.shift/12)}オクターブ${r.shift>0?'低い':'高い'}</b>声で歌っていたので、その高さで採点しました。`:''}</p>`+
+   r.rows.map(x=>`<div class="row"><span>${jp(x.m)}${octN(x.m)}（${nm(x.m)}）</span><div class="tr"><div class="fl" style="width:${Math.round(x.ok*100)}%;background:${x.ok>=.7?'var(--ok)':x.ok>=.4?'var(--voice)':'var(--off)'}"></div></div><span class="n">${Math.round(x.ok*100)}%</span><span class="n c">${x.med==null?'—':(x.med>0?'+':'')+Math.round(x.med)+'¢'}</span></div>`).join('')+
    `<p class="hint" style="margin-top:10px">％は目標の±50セント以内に入っていた時間の割合、右端はずれの中央値（＋は高め）。</p></div>`;
 }
 
@@ -483,12 +509,12 @@ async function analyze(f,hint){
   const sr=ab.sampleRate,k=Math.max(1,Math.round(sr/16000)),sr2=sr/k,ch=[...Array(ab.numberOfChannels)].map((_,i)=>ab.getChannelData(i));
   const len=Math.floor(Math.min(ab.length,sr*180)/k),ds=new Float32Array(len);
   for(let i=0;i<len;i++){let s=0;for(let j=0;j<k;j++)for(const c of ch)s+=c[i*k+j];ds[i]=s/(k*ch.length)}
-  const win=1024,hop=256,out=[],h=[];
+  const win=1024,hop=256,out=[],h=[],ofx=octFixer();
   for(let i=0,c=0;i+win<=len;i+=hop,c++){
     const b=ds.subarray(i,i+win);let m=null;
     if(rms(b)>0.002){const fr=yin(b,sr2);if(fr&&yin.q<0.3){m=toM(fr);if(m<36||m>92)m=null}}
     h.push(m);if(h.length>3)h.shift();
-    out.push({t:(i+win/2)/sr2,m:m==null?null:med3(h)});
+    const tt=(i+win/2)/sr2,mv=ofx(m==null?null:med3(h),tt);if(ofx.undo)undoHold(out,ofx.undo);out.push({t:tt,m:mv});
     if(c%300===0){hint.textContent=`解析中… ${Math.round(i/len*100)}%`;await new Promise(r=>setTimeout(r,0))}
   }
   return {T:out,dur:len/sr2,buf:ab,v:out.filter(p=>p.m!=null).length};
@@ -549,6 +575,7 @@ function range0(){
 function draw(){
   if(!W)return;
   const [lo,hi]=range(),rh=H/(hi-lo+1),big=rh>=18,kb=big?72:50,y=m=>H-(m-lo+0.5)*rh;
+  const sh=mode==='prac'?prac.shift:0;
   g.fillStyle=C.deep;g.fillRect(0,0,W,H);
   const hl=cur!=null?Math.round(cur):null;
   for(let m=Math.floor(lo)-1;m<=Math.ceil(hi)+1;m++){
@@ -557,7 +584,7 @@ function draw(){
     g.fillStyle=m===hl?C.voice:bk?'#1b1f29':'#d9dce4';g.fillRect(0,top+0.5,bk?kb*0.62:kb-2,rh-1);
     if(big){g.fillStyle='#1c2130';g.fillRect(kb,y(m)-0.5,W-kb,1);if(m===hl){g.fillStyle='rgba(61,220,151,.10)';g.fillRect(kb,y(m)-rh/4,W-kb,rh/2)}}
     if(pc(m)===0){g.fillStyle=C.cline;g.fillRect(kb,top+rh-1,W-kb,1)}
-    if(rh>=9&&(pc(m)===0||big)){g.fillStyle=bk?'#9aa1b2':'#4a5163';g.font=(big?'600 13px':'600 12px')+' "Zen Kaku Gothic New",sans-serif';g.textBaseline='middle';g.textAlign='right';g.fillText(big?jp(m)+(pc(m)===0?' '+nm(m):''):nm(m),kb-4,y(m));g.textAlign='left'}
+    if(rh>=9&&(pc(m)===0||big)){g.fillStyle=bk?'#9aa1b2':'#4a5163';g.font=(big?'600 13px':'600 12px')+' "Zen Kaku Gothic New",sans-serif';g.textBaseline='middle';g.textAlign='right';g.fillText(big?jp(m)+octN(m-sh):nm(m-sh),kb-4,y(m));g.textAlign='left'}
   }
   // time mapping
   let pts=trail,X,tNow=null;
@@ -606,9 +633,10 @@ function readout(){
   const el=$('#note'),sub=$('#sub'),nd=$('#needle');
   if(cur==null||!micOn){el.textContent='—';el.classList.add('dim');sub.textContent=micOn?'声を出してください':'声を出すと表示されます';nd.style.left='50%';return}
   const ref=curTarget?curTarget.m:Math.round(cur),c=(cur-ref)*100;
-  el.classList.remove('dim');el.textContent=jp(Math.round(cur));
-  const hz=440*2**((cur-69)/12);
-  sub.textContent=(curTarget?`目標 ${jp(ref)} ${nm(ref)}　`:`${nm(Math.round(cur))}　${hz.toFixed(1)}Hz　`)+`${c>0?'+':''}${Math.round(c)}¢`;
+  el.classList.remove('dim');const sh=mode==='prac'?prac.shift:0,real=Math.round(cur)-sh;
+  el.innerHTML=`${jp(real)}<small>${octN(real)}</small>`;
+  const hz=440*2**((cur-sh-69)/12);
+  sub.textContent=(curTarget?`目標 ${jp(ref)}${octN(ref-sh)}　`:`${nm(real)}　${hz.toFixed(1)}Hz　`)+`${c>0?'+':''}${Math.round(c)}¢`;
   nd.style.left=(50+Math.max(-50,Math.min(50,c)))+'%';
 }
 
@@ -636,7 +664,7 @@ $('#resetBtn').onclick=()=>{allM=[];trail=[];renderStats()};
 $('#singBtn').onclick=()=>runPractice(false);
 $('#listenBtn').onclick=()=>runPractice(true);
 $('#upBtn').onclick=()=>{const s=$('#root');if(s.selectedIndex<s.options.length-1)s.selectedIndex++;resetPrac()};
-function resetPrac(){if(prac.running)return;lastRes=null;trail=[];prac.notes=buildNotes(0);renderResult();renderStats()}
+function resetPrac(){if(prac.running)return;prac.shift=0;lastRes=null;trail=[];prac.notes=buildNotes(0);renderResult();renderStats()}
 ['#ex','#root','#bpm'].forEach(s=>$(s).addEventListener('change',resetPrac));
 /* ---------- model curves: skilled vs beginner (illustrative) ---------- */
 const sm=x=>x<=0?0:x>=1?1:x*x*(3-2*x);
@@ -685,6 +713,8 @@ document.querySelectorAll('.mbtn button').forEach(btn=>btn.onclick=()=>{
   o.connect(lp).connect(gn).connect(ac.destination);o.start(t0);o.stop(t0+m.dur+0.05);
   mplay[btn.dataset.i]={t0};const cn=mcs[+btn.dataset.i];const tick=()=>{drawModel(cn);if(ac.currentTime<t0+m.dur+0.1)requestAnimationFrame(tick)};tick();
 });
+/* read-only hook for automated accuracy tests */
+window.pitchlabDebug={get trail(){return trail},get fileT(){return fileT},get micOn(){return micOn},get shift(){return prac.shift},get res(){return lastRes}};
 prac.notes=buildNotes(0);
 if(MOBILE)document.querySelectorAll('[data-mob]').forEach(e=>e.hidden=false);
 loadTakes();
@@ -692,4 +722,5 @@ renderStats();
 requestAnimationFrame(frame);
 }
 </script>
+
 </body></html>
