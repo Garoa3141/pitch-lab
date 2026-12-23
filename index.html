@@ -30,6 +30,7 @@ h1{font-size:clamp(32px,5vw,46px);line-height:1.05;letter-spacing:-.02em;margin:
 .tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;align-items:center}
 .tabs .sens:first-of-type{margin-left:auto}
 .sens{display:flex;align-items:center;gap:8px;color:var(--mut);font-size:15px}
+.sens button{font:inherit;font-size:15px;min-width:44px;min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
 .level{grid-column:2;height:6px;border-radius:3px;background:var(--panel);overflow:hidden;margin-top:6px}
 .level i{display:block;height:100%;width:0;background:var(--mut);transition:width .06s linear}
 .level i.v{background:var(--ok)}
@@ -116,7 +117,8 @@ input[type=range]{accent-color:var(--ok);width:160px}
   <button role="tab" data-m="free" aria-selected="true">フリーで歌う</button>
   <button role="tab" data-m="prac" aria-selected="false">音階練習</button>
   <button role="tab" data-m="file" aria-selected="false">録音を解析</button>
-  <label class="sens">縦の拡大 <select id="zoom"><option value="13" selected>大（1オクターブ）</option><option value="19">中</option><option value="0">全体</option></select></label>
+  <label class="sens">縦の拡大 <select id="zoom"><option value="13">大（1オクターブ）</option><option value="19" selected>中（1オクターブ半）</option><option value="0">全体</option></select></label>
+  <span class="sens" id="mv"><button id="mvUp" aria-label="高い音のほうへ動かす">▲</button><button id="mvDn" aria-label="低い音のほうへ動かす">▼</button><button id="mvFit">声に合わせる</button></span>
   <label class="sens">マイク感度 <select id="sens"><option value="0.0005">最大</option><option value="0.001" selected>高い</option><option value="0.0025">ふつう</option><option value="0.007">低い</option></select></label>
   <label class="sens"><input type="checkbox" id="nr" checked> ノイズ除去</label>
 </div>
@@ -125,7 +127,7 @@ input[type=range]{accent-color:var(--ok);width:160px}
 
 <div class="bar" data-for="free">
   <button class="b main" id="micBtn">マイクを開始</button>
-  <label>表示する音域 <select id="rng"><option value="40,72">低め（男性向け E2–C5）</option><option value="45,79" selected>標準（A2–G5）</option><option value="52,86">高め（女性向け E3–D6）</option></select></label>
+  <label id="rngL">表示する音域 <select id="rng"><option value="40,72">低め（男性向け E2–C5）</option><option value="45,79" selected>標準（A2–G5）</option><option value="52,86">高め（女性向け E3–D6）</option></select></label>
   <button class="b" id="recBtn">● 録音</button>
   <button class="b" id="resetBtn">記録をリセット</button>
   <p class="mob" data-mob hidden>スマホのこの画面ではマイクが使えないことがあります。そのときはボイスメモで録音し、iPhoneなら録音の「…」→「共有」→「“ファイル”に保存」してから、「録音を解析」タブ、または「音階練習」の「録音ファイルで採点」で読み込んでください。</p>
@@ -228,17 +230,18 @@ function yin(b,sr){
 const rms=b=>{let s=0;for(let i=0;i<b.length;i++)s+=b[i]*b[i];return Math.sqrt(s/b.length)};
 const toM=f=>69+12*Math.log2(f/440);
 /* a sudden one- or two-octave jump that lasts under ~0.1 s is a detection slip, not singing: fold it back */
-function octFixer(){let ref=null,lastT=-9,run=0,runK=0,recent=[];
-  const fx=(m,t)=>{fx.undo=0;if(m==null)return null;
-    if(t-lastT>0.35){ref=null;recent=[];run=0}lastT=t;
+function octFixer(){let ref=null,lastT=-9,run=0,runK=0,recent=[],cnt=0;
+  const fx=(m,t,fading)=>{fx.undo=0;if(m==null)return null;
+    if(t-lastT>0.35){ref=null;recent=[];run=0;cnt=0}lastT=t;
     if(ref!=null){const k=Math.round((m-ref)/12);
-      if(k!==0&&Math.abs(m-ref-12*k)<1.3){if(k===runK)run++;else{runK=k;run=1}
-        if(run<7)m-=12*k;else{recent=[];run=0;fx.undo=k}}else run=0}
-    recent.push(m);if(recent.length>9)recent.shift();const v=[...recent].sort((x,y)=>x-y);ref=v[v.length>>1];return m};
+      if(k!==0&&Math.abs(m-ref-12*k)<1.3){if(fading)run=0;else if(k===runK)run++;else{runK=k;run=1}
+        /* right after the onset the first frames are the suspect ones: settle sooner and move them too */
+        const early=cnt-run<4;if(run<(early?4:7))m-=12*k;else{fx.undo=k;fx.n=early?cnt:6;recent=[];run=0}}else run=0}
+    cnt++;recent.push(m);if(recent.length>9)recent.shift();const v=[...recent].sort((x,y)=>x-y);ref=v[v.length>>1];return m};
   return fx}
 /* the leap was real: move the last 6 voiced points, held back until now, to where they were sung */
-function undoHold(pts,k){for(let i=pts.length-1,n=0;i>=0&&n<6;i--)if(pts[i].m!=null){pts[i].m+=12*k;n++}}
-let octLive=octFixer();
+function undoHold(pts,k,N){for(let i=pts.length-1,n=0;i>=0&&n<N;i--)if(pts[i].m!=null){pts[i].m+=12*k;n++}}
+let octLive=octFixer(),lvls=[];
 const med3=a=>{const v=a.filter(x=>x!=null);if(!v.length)return null;v.sort((x,y)=>x-y);return v[v.length>>1]};
 
 /* ---------- state ---------- */
@@ -296,13 +299,15 @@ function capture(){
   voicedRun=m==null?0:voicedRun+1;if(voicedRun<2&&!(cur!=null))m=null;
   hist.push(m);if(hist.length>3)hist.shift();
   m=m==null?null:med3(hist);
-  const t=ac.currentTime;m=octLive(m,t);if(octLive.undo){undoHold(trail,octLive.undo);if(rec)undoHold(rec.trail,octLive.undo)}let d=m,e=null;curTarget=null;
+  const t=ac.currentTime;/* while a note dies away its period is easily misread by an octave, so no leap is accepted then */
+  lvls.push(lv);if(lvls.length>25)lvls.shift();m=octLive(m,t,lv<0.5*Math.max(...lvls));if(octLive.undo){undoHold(trail,octLive.undo,octLive.n);if(rec)undoHold(rec.trail,octLive.undo,octLive.n)}let d=m,e=null;curTarget=null;
   if(prac.running&&!prac.listen){
     const n=activeNote(t);
     if(n){curTarget=n;
-      if(m!=null&&$('#fold').checked){const k=Math.round((n.m-m)/12);prac.votes[k]=(prac.votes[k]||0)+1;
+      if(m!=null&&!prac.locked&&$('#fold').checked){const k=Math.round((n.m-m)/12);prac.votes[k]=(prac.votes[k]||0)+1;
         const top=+Object.keys(prac.votes).reduce((x,y)=>prac.votes[y]>prac.votes[x]?y:x);
-        if(12*top!==prac.shift){const dv=12*top-prac.shift;trail.forEach(p=>{if(p.m!=null)p.m+=dv});prac.shift=12*top}}}
+        if(Object.values(prac.votes).reduce((x,y)=>x+y)>=15){prac.locked=1;
+        if(12*top!==prac.shift){const dv=12*top-prac.shift;trail.forEach(p=>{if(p.m!=null)p.m+=dv});prac.shift=12*top}}}}
   }
   if(m!=null&&mode==='prac'){d=m+prac.shift;if(curTarget)e=(d-curTarget.m)*100}
   cur=d;if(!(mode==='prac'&&!prac.running))trail.push({t,m:d,e});
@@ -329,7 +334,7 @@ async function runPractice(listen){
   if(rec)await stopRec();
   const s=spb(),c0=ac.currentTime+0.25;
   for(let k=0;k<4;k++)tone(k?1200:1600,c0+k*s,c0+k*s+0.05,0.15,'square');
-  prac.notes=buildNotes(c0+4*s);prac.listen=listen;prac.running=true;prac.shift=0;prac.votes={};
+  prac.notes=buildNotes(c0+4*s);prac.listen=listen;prac.running=true;prac.votes={};prac.locked=0;if(!$('#fold').checked)prac.shift=0;
   if(!listen&&$('#recPrac').checked){const ex=EX[+$('#ex').value];startRec('prac',`${ex.name}（${jp(+$('#root').value)} ${nm(+$('#root').value)}）`)}
   prac.end=prac.notes[prac.notes.length-1].t1;trail=[];lastRes=null;$('#result').innerHTML='';
   if(listen||$('#guide').checked)prac.notes.forEach(n=>tone(440*2**((n.m-69)/12),n.t0,n.t1,listen?0.22:0.12));
@@ -441,7 +446,7 @@ $('#takes').addEventListener('click',async e=>{
     let dl=null;try{dl=window.claude&&window.claude.use?await window.claude.use('downloads'):null}catch(err){}
     if(dl){try{await dl.save({filename:fn,data:t.blob})}catch(err){}return}
     const a=document.createElement('a');a.href=URL.createObjectURL(t.blob);a.download=fn;document.body.appendChild(a);a.click();a.remove();return}
-  if(b.dataset.a==='open'){if(prac.running)return;stopPlay();setMode('file');fileT=t.trail.map(p=>({t:p.t,m:p.m}));fileDur=t.dur;fileBuf=null;$('#playBtn').disabled=true;
+  if(b.dataset.a==='open'){if(prac.running)return;stopPlay();setMode('file');fileT=t.trail.map(p=>({t:p.t,m:p.m}));view.file=null;fileDur=t.dur;fileBuf=null;$('#playBtn').disabled=true;
     $('#fileHint').textContent=`「${t.label}」（${fmtD(t.date)}）を開きました。`;renderStats();window.scrollTo({top:0,behavior:'smooth'});
     try{ensureAC();fileBuf=await ac.decodeAudioData(await t.blob.arrayBuffer());$('#playBtn').disabled=false}catch(err){$('#fileHint').textContent+=' このブラウザではこの録音を再生できません。'}}
 });
@@ -509,12 +514,12 @@ async function analyze(f,hint){
   const sr=ab.sampleRate,k=Math.max(1,Math.round(sr/16000)),sr2=sr/k,ch=[...Array(ab.numberOfChannels)].map((_,i)=>ab.getChannelData(i));
   const len=Math.floor(Math.min(ab.length,sr*180)/k),ds=new Float32Array(len);
   for(let i=0;i<len;i++){let s=0;for(let j=0;j<k;j++)for(const c of ch)s+=c[i*k+j];ds[i]=s/(k*ch.length)}
-  const win=1024,hop=256,out=[],h=[],ofx=octFixer();
+  const win=1024,hop=256,out=[],h=[],fl=[],ofx=octFixer();
   for(let i=0,c=0;i+win<=len;i+=hop,c++){
     const b=ds.subarray(i,i+win);let m=null;
     if(rms(b)>0.002){const fr=yin(b,sr2);if(fr&&yin.q<0.3){m=toM(fr);if(m<36||m>92)m=null}}
     h.push(m);if(h.length>3)h.shift();
-    const tt=(i+win/2)/sr2,mv=ofx(m==null?null:med3(h),tt);if(ofx.undo)undoHold(out,ofx.undo);out.push({t:tt,m:mv});
+    const tt=(i+win/2)/sr2;fl.push(rms(b));if(fl.length>25)fl.shift();const mv=ofx(m==null?null:med3(h),tt,fl[fl.length-1]<0.5*Math.max(...fl));if(ofx.undo)undoHold(out,ofx.undo,ofx.n);out.push({t:tt,m:mv});
     if(c%300===0){hint.textContent=`解析中… ${Math.round(i/len*100)}%`;await new Promise(r=>setTimeout(r,0))}
   }
   return {T:out,dur:len/sr2,buf:ab,v:out.filter(p=>p.m!=null).length};
@@ -525,13 +530,13 @@ function jumpToVoice(T,off){const v=T.find(p=>p.m!=null);if(!v)return;const [ta,
   if(z&&tb-ta>z)$('#fpos').value=Math.max(0,Math.min(1,(v.t+(off||0)-0.5-ta)/(tb-ta-z)))}
 $('#file').addEventListener('change',async ev=>{
   const f=ev.target.files[0];if(!f)return;stopPlay();const hint=$('#fileHint');hint.textContent='読み込み中…';
-  try{const r=await analyze(f,hint);fileT=r.T;fileDur=r.dur;fileBuf=r.buf;$('#playBtn').disabled=false;jumpToVoice(r.T);
+  try{const r=await analyze(f,hint);fileT=r.T;view.file=null;fileDur=r.dur;fileBuf=r.buf;$('#playBtn').disabled=false;jumpToVoice(r.T);
     hint.textContent=r.v<20?'声がほとんど検出できませんでした。伴奏なしで、マイクの近くで録音したものを試してください。':`解析しました（${r.dur.toFixed(1)}秒）。黄色い線があなたの音程です。`;renderStats();
   }catch(e){hint.textContent=badMsg(f,e)}
 });
 $('#refFile').addEventListener('change',async ev=>{
   const f=ev.target.files[0];if(!f)return;stopPlay();const hint=$('#fileHint');hint.textContent='お手本を読み込み中…';
-  try{const r=await analyze(f,hint);refT=r.T;refDur=r.dur;refBuf=r.buf;$('#refPlayBtn').disabled=false;if(!fileT.length)jumpToVoice(r.T,refOff);
+  try{const r=await analyze(f,hint);refT=r.T;if(!fileT.length)view.file=null;refDur=r.dur;refBuf=r.buf;$('#refPlayBtn').disabled=false;if(!fileT.length)jumpToVoice(r.T,refOff);
     hint.textContent=r.v<20?'お手本から声がほとんど検出できませんでした。伴奏の入っていないアカペラ（ボーカルだけ）の音源を使ってください。':`お手本を解析しました（${r.dur.toFixed(1)}秒）。緑の線がお手本です。出だし・伸ばす音の揺れ方・フレーズの終わりを自分の線と見比べてください。`;renderStats();
   }catch(e){hint.textContent=badMsg(f,e)}
 });
@@ -547,24 +552,24 @@ $('#refPlayBtn').onclick=()=>playFile('ref');
 const cv=$('#cv'),g=cv.getContext('2d');let W=0,H=0;
 const cvRO=new ResizeObserver(()=>{const r=cv.getBoundingClientRect(),d=devicePixelRatio||1;W=r.width;H=r.height;cv.width=Math.round(W*d);cv.height=Math.round(H*d);g.setTransform(d,0,0,d,0,0)});cvRO.observe(cv);
 const C={deep:'#0b0d12',lane:'#12151d',black:'#0d0f15',line:'#232836',cline:'#3a4152',mut:'#a3aabb',ink:'#eef0f5',voice:'#ffcf5c',ok:'#3ddc97',off:'#ff6b5a'};
-let viewC=60;
+/* the keyboard never follows the voice: each view has one fixed lowest row, set once and moved only by hand */
+const LOW=36,HIGH=92,view={free:null,file:null};
+try{const v=JSON.parse(localStorage.getItem('pitchlab-view'));if(Number.isFinite(v))view.free=v}catch(e){}
 function fileWin(){const has=refT.length>0,ta=has?Math.min(0,refOff):0,tb=Math.max(fileDur,has?refDur+refOff:0)||1,z=+$('#fz').value;
   if(!z||tb-ta<=z)return [ta,tb];
   let a=ta+(+$('#fpos').value)*(tb-ta-z);
   if(playing&&ac){const c=ac.currentTime-playStart+(playWhich==='ref'?refOff:0);if(c<a+z*0.1||c>a+z*0.8){a=Math.max(ta,Math.min(tb-z,c-z*0.3));$('#fpos').value=(a-ta)/(tb-ta-z)}}
   return [a,a+z];}
+function centreLo(v,z){const q=[...v].sort((a,b)=>a-b),mid=(q[Math.floor(q.length*.05)]+q[Math.floor(q.length*.95)])/2;return Math.round(mid-(z-1)/2)}
+const clampLo=(lo,z)=>Math.max(LOW,Math.min(HIGH-z+1,lo));
+function setView(lo){view[mode]=clampLo(lo,+$('#zoom').value);if(mode==='free')try{localStorage.setItem('pitchlab-view',JSON.stringify(view.free))}catch(e){}}
+function heard(){return (mode==='file'?(fileT.length?fileT:refT):trail).filter(p=>p.m!=null).map(p=>p.m)}
 function zoomed(full){
-  const z=+$('#zoom').value;if(!z||full[1]-full[0]+1<=z)return full;
-  let tgt=null;
-  if(mode==='free'){const dm=!micOn&&!trail.length,src=dm?demo:trail,tn=dm?demoEnd:now(),win=W<600?5:8;
-    const v=src.filter(p=>p.m!=null&&p.t>tn-win).map(p=>p.m);
-    if(v.length){const mn=Math.min(...v),mx=Math.max(...v),last=v[v.length-1];
-      tgt=mx-mn<z-3?(mn+mx)/2:last}}
-  else if(mode==='file'){const [a,b]=fileWin(),v=fileT.concat(refT.map(p=>({t:p.t+refOff,m:p.m}))).filter(p=>p.m!=null&&p.t>=a&&p.t<=b).map(p=>p.m).sort((x,y)=>x-y);if(v.length)tgt=v[v.length>>1]}
-  else if(mode==='prac'){const n=prac.running?activeNote(now())||prac.notes.find(n=>n.t1>now()):null;tgt=n?n.m:(prac.notes[0]?prac.notes[0].m+3:null)}
-  if(tgt!=null)viewC+=(tgt-viewC)*(mode==='file'?0.25:0.08);
-  const half=(z-1)/2;let lo=viewC-half;lo=Math.max(full[0],Math.min(full[1]-z+1,lo));return [lo,lo+z-1];
+  const z=+$('#zoom').value;if(!z||mode==='prac')return full;
+  if(view[mode]==null){const v=heard();if(v.length>=30)setView(centreLo(v,z))}
+  const lo=clampLo(view[mode]??centreLo(demo.filter(p=>p.m!=null).map(p=>p.m),z),z);return [lo,lo+z-1];
 }
+function showMv(){const z=+$('#zoom').value;$('#mv').hidden=!z||mode==='prac';$('#rngL').hidden=!!z}
 function range(){return zoomed(range0())}
 function range0(){
   if(mode==='prac'){const r=+$('#root').value,ex=EX[+$('#ex').value],top=Math.max(...ex.st);return [r-3,r+top+3]}
@@ -619,6 +624,13 @@ function draw(){
   if(mode==='file'&&playing){const x=X(ac.currentTime-playStart+(playWhich==='ref'?refOff:0));g.fillStyle=C.ink;g.fillRect(x,0,2,H)}
   if(cur!=null&&(micOn)&&mode!=='file'&&tNow>-1e8){const x=mode==='prac'?X(tNow):W-16;g.fillStyle=C.voice;g.beginPath();g.arc(x,y(cur),7,0,7);g.fill();g.strokeStyle=C.deep;g.lineWidth=2;g.stroke();
     if(big){const ref=curTarget?curTarget.m:Math.round(cur),c=Math.round((cur-ref)*100);g.font='700 14px "Zen Kaku Gothic New",sans-serif';g.textBaseline='middle';g.textAlign='right';g.fillStyle=Math.abs(c)<=25?C.ok:C.voice;g.fillText((c>0?'+':'')+c+'¢',x-12,y(cur)-14);g.textAlign='left'}}
+  // the voice is outside the fixed window: say where
+  {const edge=(up,t,x)=>{g.font='700 15px "Zen Kaku Gothic New",sans-serif';g.textAlign='right';g.textBaseline='middle';const w=g.measureText(t).width;
+      const yy=up?18:H-34;g.fillStyle=C.voice;g.beginPath();g.roundRect(x-w-16,yy-13,w+16,26,6);g.fill();g.fillStyle='#1d1600';g.fillText(t,x-8,yy);g.textAlign='left'};
+    const name=m=>jp(Math.round(m))+octN(Math.round(m)-sh);
+    if(mode!=='file'&&micOn&&cur!=null){if(cur>hi+.5)edge(true,'▲ '+name(cur),W-12);else if(cur<lo-.5)edge(false,'▼ '+name(cur),W-12)}
+    else if(mode==='file'){const [a,b]=fileWin();let up=0,dn=0;for(const p of fileT)if(p.m!=null&&p.t>=a&&p.t<=b){if(p.m>hi+.5)up++;else if(p.m<lo-.5)dn++}
+      if(up>5)edge(true,'▲ 上に続きがあります',W-12);if(dn>5)edge(false,'▼ 下に続きがあります',W-12)}}
   // labels
   g.font='500 13px "Zen Kaku Gothic New",sans-serif';g.textBaseline='bottom';g.fillStyle=C.mut;
   if(mode==='free'&&!micOn&&!trail.length)g.fillText('サンプル表示：「マイクを開始」で自分の声に置き換わります',kb+12,H-10);
@@ -651,21 +663,26 @@ function frame(){
 
 /* ---------- wiring ---------- */
 function setMode(m){
-  mode=m;document.querySelectorAll('.tabs button').forEach(b=>b.setAttribute('aria-selected',b.dataset.m===m));
+  mode=m;document.querySelectorAll('.tabs [data-m]').forEach(b=>b.setAttribute('aria-selected',b.dataset.m===m));
   document.querySelectorAll('.bar[data-for]').forEach(b=>b.hidden=b.dataset.for!==m);
   if(m!=='prac'){$('#result').innerHTML=''}else{if(!prac.running&&!lastRes)prac.notes=buildNotes(0);renderResult()}
   if(m==='prac'&&!lastRes)trail=[];
-  renderStats();
+  showMv();renderStats();
 }
-document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{if(!prac.running)setMode(b.dataset.m)});
+document.querySelectorAll('.tabs [data-m]').forEach(b=>b.onclick=()=>{if(!prac.running)setMode(b.dataset.m)});
 $('#nr').onchange=async()=>{if(micOn&&!prac.running){stopMic();await startMic()}};
 $('#micBtn').onclick=()=>micOn?stopMic():startMic();
 $('#resetBtn').onclick=()=>{allM=[];trail=[];renderStats()};
 $('#singBtn').onclick=()=>runPractice(false);
 $('#listenBtn').onclick=()=>runPractice(true);
 $('#upBtn').onclick=()=>{const s=$('#root');if(s.selectedIndex<s.options.length-1)s.selectedIndex++;resetPrac()};
-function resetPrac(){if(prac.running)return;prac.shift=0;lastRes=null;trail=[];prac.notes=buildNotes(0);renderResult();renderStats()}
+function resetPrac(){if(prac.running)return;lastRes=null;trail=[];prac.notes=buildNotes(0);renderResult();renderStats()}
 ['#ex','#root','#bpm'].forEach(s=>$(s).addEventListener('change',resetPrac));
+const move=d=>setView(range()[0]+d);
+$('#mvUp').onclick=()=>move(3);$('#mvDn').onclick=()=>move(-3);
+$('#mvFit').onclick=()=>{const v=heard();if(v.length)setView(centreLo(v,+$('#zoom').value))};
+let zPrev=+$('#zoom').value;
+$('#zoom').onchange=()=>{const z=+$('#zoom').value;for(const k of ['free','file'])if(z&&zPrev&&view[k]!=null)view[k]=clampLo(view[k]+Math.round((zPrev-z)/2),z);if(z)zPrev=z;showMv()};
 /* ---------- model curves: skilled vs beginner (illustrative) ---------- */
 const sm=x=>x<=0?0:x>=1?1:x*x*(3-2*x);
 const vib=(t,a)=>a*Math.sin(2*Math.PI*5.5*t);
@@ -714,11 +731,11 @@ document.querySelectorAll('.mbtn button').forEach(btn=>btn.onclick=()=>{
   mplay[btn.dataset.i]={t0};const cn=mcs[+btn.dataset.i];const tick=()=>{drawModel(cn);if(ac.currentTime<t0+m.dur+0.1)requestAnimationFrame(tick)};tick();
 });
 /* read-only hook for automated accuracy tests */
-window.pitchlabDebug={get trail(){return trail},get fileT(){return fileT},get micOn(){return micOn},get shift(){return prac.shift},get res(){return lastRes}};
+window.pitchlabDebug={get trail(){return trail},get fileT(){return fileT},get micOn(){return micOn},get shift(){return prac.shift},get range(){return range()},get res(){return lastRes}};
 prac.notes=buildNotes(0);
 if(MOBILE)document.querySelectorAll('[data-mob]').forEach(e=>e.hidden=false);
 loadTakes();
-renderStats();
+showMv();renderStats();
 requestAnimationFrame(frame);
 }
 </script>
